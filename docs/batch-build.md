@@ -25,8 +25,10 @@ paths resolve beside the plan. Explicit HTTPS sources must match `allowed_hosts`
 the downloader does not crawl links. The workflow stores source bytes by checksum,
 parses recognized text, extracts hierarchy and builds a snapshot only if all
 sources were processed. Re-running with an already published output fails safely.
-An interrupted run can reuse content-addressed acquired files, but does not
-silently resume a partially published snapshot.
+Retry using the same report path to reuse successful HTTPS acquisitions from the
+adjacent `<report-stem>-artifacts` directory. Receipts preserve actual retrieval
+timestamps, and cached bytes and allowlists are checked before reuse. Use a fresh
+report path to reacquire sources. Local sources are reread on each attempt.
 
 The report always lists processed documents, source failures, pending OCR or
 parsing review, source-review readiness and G1 blockers when a snapshot is built.

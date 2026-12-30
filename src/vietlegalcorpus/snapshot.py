@@ -24,11 +24,7 @@ from vietlegalcorpus.schemas import (
     RelationEdge,
     SourceArtifact,
 )
-from vietlegalcorpus.source_review import (
-    OfficialSourceReview,
-    read_source_review,
-    review_covers_bundle,
-)
+from vietlegalcorpus.source_review import OfficialSourceReview, review_covers_bundle
 
 
 class SnapshotError(ValueError):
@@ -102,7 +98,7 @@ def _snapshot_path(root: Path, relative_path: str) -> Path:
     return path
 
 
-def _validate_record_files(snapshot_dir: Path, manifest: CorpusManifest) -> None:
+def _validate_record_files(manifest: CorpusManifest, record_files: dict[str, bytes]) -> None:
     entries = {entry.relative_path: entry for entry in manifest.entries}
     for _field, filename, record_type, identifier in _RECORDS:
         relative_path = f"records/{filename}"
@@ -110,8 +106,7 @@ def _validate_record_files(snapshot_dir: Path, manifest: CorpusManifest) -> None
         if entry is None or entry.record_type != record_type:
             raise SnapshotError(f"missing or mistyped record inventory: {relative_path}")
         identifiers: list[str] = []
-        path = _snapshot_path(snapshot_dir, relative_path)
-        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        for number, line in enumerate(record_files[filename].splitlines(), 1):
             try:
                 record = _MODELS[record_type].model_validate_json(line)
             except ValueError as exc:
@@ -287,45 +282,57 @@ def validate_snapshot(
         if expected_sha256 is not None:
             if re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None:
                 raise SnapshotError("expected_sha256 must be 64 lowercase hexadecimal characters")
-            manifest_hash = sha256_file(_snapshot_path(snapshot_dir, "manifest.json"))
-            if manifest_hash != expected_sha256:
-                raise SnapshotError("snapshot does not match the expected SHA-256")
-        return _validate_snapshot(snapshot_dir)
+        return _validate_snapshot(snapshot_dir, expected_sha256)
     except (OSError, ValueError) as exc:
         if isinstance(exc, SnapshotError):
             raise
         raise SnapshotError(f"snapshot validation failed: {exc}") from exc
 
 
-def _validate_snapshot(snapshot_dir: Path) -> SnapshotValidation:
+def _validate_snapshot(snapshot_dir: Path, expected_sha256: str | None) -> SnapshotValidation:
     """Validate manifest schema, ordering, counts, file hashes, and snapshot hash."""
     try:
-        manifest = CorpusManifest.model_validate_json(
-            _snapshot_path(snapshot_dir, "manifest.json").read_text(encoding="utf-8")
-        )
-    except (OSError, ValueError) as exc:
+        manifest_bytes = _snapshot_path(snapshot_dir, "manifest.json").read_bytes()
+    except OSError as exc:
+        raise SnapshotError("manifest is missing or invalid") from exc
+    snapshot_sha256 = sha256_bytes(manifest_bytes)
+    if expected_sha256 is not None and snapshot_sha256 != expected_sha256:
+        raise SnapshotError("snapshot does not match the expected SHA-256")
+    try:
+        manifest = CorpusManifest.model_validate_json(manifest_bytes)
+    except ValueError as exc:
         raise SnapshotError("manifest is missing or invalid") from exc
     paths = [entry.relative_path for entry in manifest.entries]
     if paths != sorted(paths):
         raise SnapshotError("manifest entries are not sorted")
+    record_files: dict[str, bytes] = {}
     for entry in manifest.entries:
         path = _snapshot_path(snapshot_dir, entry.relative_path)
         if not path.is_file():
             raise SnapshotError(f"manifest file is missing: {entry.relative_path}")
-        if sha256_file(path) != entry.sha256:
+        if entry.relative_path.startswith("records/"):
+            data = path.read_bytes()
+            record_files[entry.relative_path.removeprefix("records/")] = data
+            digest = sha256_bytes(data)
+            count = sum(bool(line.strip()) for line in data.splitlines())
+        else:
+            digest = sha256_file(path)
+            count = 1
+        if digest != entry.sha256:
             raise SnapshotError(f"checksum mismatch: {entry.relative_path}")
-        count = _record_count(path) if entry.relative_path.startswith("records/") else 1
         if count != entry.record_count:
             raise SnapshotError(f"record count mismatch: {entry.relative_path}")
 
-    _validate_record_files(snapshot_dir, manifest)
+    _validate_record_files(manifest, record_files)
     evidence_path = _snapshot_path(snapshot_dir, "records/source_evidence.jsonl")
     if manifest.source_evidence_sha256 is None:
         raise SnapshotError("snapshot lacks source evidence integrity metadata; rebuild it")
-    if not evidence_path.is_file() or sha256_file(evidence_path) != manifest.source_evidence_sha256:
+    evidence_bytes = evidence_path.read_bytes() if evidence_path.is_file() else None
+    if evidence_bytes is None or sha256_bytes(evidence_bytes) != manifest.source_evidence_sha256:
         raise SnapshotError("source evidence checksum mismatch")
+    record_files["source_evidence.jsonl"] = evidence_bytes
     try:
-        bundle = read_bundle(snapshot_dir / "records")
+        bundle = read_bundle(snapshot_dir / "records", verified_files=record_files)
     except (OSError, ValueError) as exc:
         raise SnapshotError("snapshot corpus records are invalid") from exc
     quality = evaluate_bundle(bundle)
@@ -351,21 +358,19 @@ def _validate_snapshot(snapshot_dir: Path) -> SnapshotValidation:
     review = None
     if manifest.source_review_sha256 is not None:
         review_path = _snapshot_path(snapshot_dir, "source_review.json")
-        if not review_path.is_file() or sha256_file(review_path) != manifest.source_review_sha256:
+        review_bytes = review_path.read_bytes() if review_path.is_file() else None
+        if review_bytes is None or sha256_bytes(review_bytes) != manifest.source_review_sha256:
             raise SnapshotError("source review checksum mismatch")
         try:
-            review = read_source_review(review_path)
+            review = OfficialSourceReview.model_validate_json(review_bytes)
         except (OSError, ValueError) as exc:
             raise SnapshotError("source review record is invalid") from exc
     readiness_path = _snapshot_path(snapshot_dir, "g1_readiness.json")
-    if (
-        manifest.readiness_sha256 is None
-        or not readiness_path.is_file()
-        or sha256_file(readiness_path) != manifest.readiness_sha256
-    ):
+    readiness_bytes = readiness_path.read_bytes() if readiness_path.is_file() else None
+    if readiness_bytes is None or sha256_bytes(readiness_bytes) != manifest.readiness_sha256:
         raise SnapshotError("readiness checksum missing or mismatched; rebuild legacy snapshots")
     try:
-        reported = json.loads(readiness_path.read_text(encoding="utf-8"))
+        reported = json.loads(readiness_bytes)
         target = reported["target_document_count"]
         if type(target) is not int or target < 1:
             raise ValueError("target_document_count must be a positive integer")
@@ -399,7 +404,6 @@ def _validate_snapshot(snapshot_dir: Path) -> SnapshotValidation:
     }
     if actual_files != expected_files:
         raise SnapshotError("snapshot contains missing or unlisted files")
-    snapshot_sha256 = sha256_file(snapshot_dir / "manifest.json")
     recorded_hash = (
         _snapshot_path(snapshot_dir, "snapshot.sha256").read_text(encoding="ascii").strip()
     )
@@ -430,10 +434,6 @@ def _model_json_bytes(model: BaseModel) -> bytes:
         sort_keys=True,
     )
     return f"{serialized}\n".encode()
-
-
-def _record_count(path: Path) -> int:
-    return sum(bool(line.strip()) for line in path.read_text(encoding="utf-8").splitlines())
 
 
 def _readiness(

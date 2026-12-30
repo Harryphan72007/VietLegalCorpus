@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -109,13 +110,16 @@ _RECORD_FILES: tuple[tuple[str, str, type[BaseModel]], ...] = (
 )
 
 
-def read_bundle(directory: Path) -> CorpusBundle:
+def read_bundle(
+    directory: Path, *, verified_files: Mapping[str, bytes] | None = None
+) -> CorpusBundle:
     """Load the closed set of versioned JSONL files in a corpus bundle."""
     loaded: dict[str, tuple[BaseModel, ...]] = {}
     for field_name, file_name, model in _RECORD_FILES:
         path = directory / file_name
         records: list[BaseModel] = []
-        for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        content = path.read_bytes() if verified_files is None else verified_files[file_name]
+        for line_number, line in enumerate(content.splitlines(), start=1):
             if line.strip():
                 try:
                     records.append(model.model_validate_json(line))
