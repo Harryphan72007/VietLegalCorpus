@@ -37,6 +37,32 @@ def test_cli_can_require_both_trusted_digest_and_readiness(tmp_path: Path) -> No
     assert json.loads(result.stdout)["ready"] is False
 
 
+def test_verified_files_and_parsed_records_use_one_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = tmp_path / "snapshot"
+    build_test_snapshot(output)
+    manifest = output / "manifest.json"
+    trusted = sha256_file(manifest)
+    original = Path.read_bytes
+    files = [
+        manifest,
+        output / "records/source_evidence.jsonl",
+        output / "records/provisions.jsonl",
+        output / "g1_readiness.json",
+    ]
+    reads = dict.fromkeys(files, 0)
+
+    def read_once(path: Path) -> bytes:
+        if path in reads:
+            reads[path] += 1
+        return original(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_once)
+    assert validate_snapshot(output, expected_sha256=trusted).snapshot_sha256 == trusted
+    assert all(count == 1 for count in reads.values())
+
+
 @pytest.mark.parametrize("digest", ["bad-digest", "0" * 64])
 def test_cli_rejects_invalid_or_mismatched_expected_digest(tmp_path: Path, digest: str) -> None:
     output = tmp_path / "snapshot"
@@ -502,3 +528,22 @@ def test_cli_build_failure_has_no_partial_output(tmp_path: Path) -> None:
     assert result.exit_code == 1
     assert "Error:" in result.stderr
     assert not output.exists()
+
+
+def test_manifest_is_hashed_and_parsed_from_same_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = tmp_path / "snapshot"
+    build_test_snapshot(output)
+    trusted = sha256_file(output / "manifest.json")
+    original = Path.read_bytes
+    reads = []
+
+    def tracked(path: Path) -> bytes:
+        if path == output / "manifest.json":
+            reads.append(path)
+        return original(path)
+
+    monkeypatch.setattr(Path, "read_bytes", tracked)
+    assert validate_snapshot(output, expected_sha256=trusted).snapshot_sha256 == trusted
+    assert len(reads) == 1
